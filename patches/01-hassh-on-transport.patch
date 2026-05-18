@@ -1,0 +1,17 @@
+diff --git a/src/cowrie/ssh/transport.py b/src/cowrie/ssh/transport.py
+index ed47444c..694a18b2 100644
+--- a/src/cowrie/ssh/transport.py
++++ b/src/cowrie/ssh/transport.py
+@@ -199,6 +199,12 @@ class HoneyPotSSHTransport(transport.SSHServerTransport, TimeoutMixin):
+         hasshAlgorithms = f"{ckexAlgs};{cencCS};{cmacCS};{ccompCS}"
+         hassh = md5(hasshAlgorithms.encode("utf-8")).hexdigest()
+ 
++        # Cowrie-policy-engine patch 01: expose HASSH on the transport so
++        # downstream code (auth checker, command hook, policy context) can
++        # read it without subscribing to the log stream. Required by P2/P4/P8.
++        self.hassh = hassh
++        self.hasshAlgorithms = hasshAlgorithms
++
+         log.msg(
+             eventid="cowrie.client.kex",
+             format="SSH client hassh fingerprint: %(hassh)s",

@@ -1,0 +1,100 @@
+diff --git a/src/cowrie/commands/free.py b/src/cowrie/commands/free.py
+index 705981d8..fd222934 100644
+--- a/src/cowrie/commands/free.py
++++ b/src/cowrie/commands/free.py
+@@ -90,7 +90,10 @@ class Command_free(HoneyPotCommand):
+ 
+     def get_free_stats(self) -> dict[str, int]:
+         """
+-        Get the free stats from /proc
++        Get the free stats from the *virtual* /proc/meminfo so the
++        output is consistent with the honeyfs and the pinned persona
++        (Cowrie-policy-engine patch 03; fixes the upstream fingerprint
++        leak where free read the real host's /proc/meminfo).
+         """
+         needed_keys = [
+             "Buffers",
+@@ -103,18 +106,55 @@ class Command_free(HoneyPotCommand):
+             "MemAvailable",
+         ]
+         mem_info_map: dict[str, int] = {}
++
++        # Try the session's virtual filesystem first; fall back to a
++        # bundled default if it can't be read. We deliberately do NOT
++        # fall back to the real host's /proc/meminfo.
++        raw: bytes | None = None
+         try:
+-            with open("/proc/meminfo") as proc_file:
+-                for line in proc_file:
+-                    tokens = line.split(":")
++            raw = self.fs.file_contents("/proc/meminfo")
++        except Exception:
++            raw = None
++        if not raw:
++            # Empty fallback; free outputs zeros, which is still better
++            # than leaking host memory layout.
++            return {k: 0 for k in needed_keys}
+ 
+-                    # Later we are going to do some math on those numbers, better not include uneeded keys for performance
+-                    if tokens[0] in needed_keys:
+-                        mem_info_map[tokens[0]] = int(tokens[1].lstrip().split(" ")[0])
++        try:
++            text = raw.decode("utf-8", errors="replace")
++            for line in text.splitlines():
++                if ":" not in line:
++                    continue
++                key, _, rest = line.partition(":")
++                key = key.strip()
++                if key in needed_keys:
++                    try:
++                        mem_info_map[key] = int(rest.strip().split(" ")[0])
++                    except (ValueError, IndexError):
++                        continue
++        except Exception:
++            pass
++
++        # Cowrie-policy-engine patch 03: if a persona is pinned for this
++        # session, override MemTotal to match. Other keys stay from honeyfs.
++        try:
++            from policy_engine.hooks import get_persona_for_protocol
++
++            persona = get_persona_for_protocol(self.protocol)
++            if persona is not None and persona.mem_total_kb > 0:
++                mem_info_map["MemTotal"] = int(persona.mem_total_kb)
++                # Keep MemAvailable plausible relative to MemTotal.
++                if "MemAvailable" in mem_info_map:
++                    mem_info_map["MemAvailable"] = min(
++                        mem_info_map["MemAvailable"], mem_info_map["MemTotal"]
++                    )
+         except Exception:
+             pass
+ 
+-        # Got a map with all tokens from /proc/meminfo and sizes in KBs
++        # Make sure every needed key has a value (zero if honeyfs lacked
++        # it) so the format string doesn't raise.
++        for k in needed_keys:
++            mem_info_map.setdefault(k, 0)
+         return mem_info_map
+ 
+ 
+diff --git a/src/cowrie/shell/realm.py b/src/cowrie/shell/realm.py
+index 8b873299..7d716295 100644
+--- a/src/cowrie/shell/realm.py
++++ b/src/cowrie/shell/realm.py
+@@ -23,6 +23,16 @@ class HoneyPotRealm:
+         user: IConchUser
+         if IConchUser in interfaces:
+             serv = shellserver.CowrieServer(self)
++            # Cowrie-policy-engine patch 03: apply pinned persona to the
++            # CowrieServer (hostname, arch) before the avatar is built.
++            # _mind is the src_ip string passed by userauth.py to
++            # portal.login. P1/P2 use it to look up the policy context.
++            try:
++                from policy_engine.hooks import on_realm_request_avatar
++
++                on_realm_request_avatar(serv, _mind)
++            except Exception:
++                pass
+             user = shellavatar.CowrieUser(avatarId, serv)
+             return interfaces[0], user, user.logout
+         if ITelnetProtocol in interfaces:

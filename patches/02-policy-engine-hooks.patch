@@ -1,0 +1,146 @@
+diff --git a/src/cowrie/core/checkers.py b/src/cowrie/core/checkers.py
+index 6eea3c88..f8b19878 100644
+--- a/src/cowrie/core/checkers.py
++++ b/src/cowrie/core/checkers.py
+@@ -137,6 +137,13 @@ class HoneypotPasswordChecker:
+                 username=theusername,
+                 password=thepassword,
+             )
++            # Cowrie-policy-engine patch 02: on_auth hook (P1 bucket, P8 visit).
++            try:
++                from policy_engine.hooks import on_auth
++
++                on_auth(None, theusername, True, ip)
++            except Exception:
++                pass
+             return True
+ 
+         log.msg(
+@@ -145,4 +152,11 @@ class HoneypotPasswordChecker:
+             username=theusername,
+             password=thepassword,
+         )
++        # Cowrie-policy-engine patch 02: on_auth hook (failed attempts feed P8).
++        try:
++            from policy_engine.hooks import on_auth
++
++            on_auth(None, theusername, False, ip)
++        except Exception:
++            pass
+         return False
+diff --git a/src/cowrie/shell/honeypot.py b/src/cowrie/shell/honeypot.py
+index 2cedd5df..ce7c1032 100644
+--- a/src/cowrie/shell/honeypot.py
++++ b/src/cowrie/shell/honeypot.py
+@@ -46,6 +46,16 @@ class HoneyPotShell:
+ 
+     def lineReceived(self, line: str) -> None:
+         log.msg(eventid="cowrie.command.input", input=line, format="CMD: %(input)s")
++        # Cowrie-policy-engine patch 02: on_command hook (P2 fingerprint,
++        # P4 key injection, P5 malware URL, P7 depth score). Runs before
++        # dispatch so policies can observe (and, later, decide on) the
++        # raw command line.
++        try:
++            from policy_engine.hooks import on_command
++
++            on_command(self.protocol, line)
++        except Exception:
++            pass
+         self.lexer = shlex.shlex(instream=line, punctuation_chars=True, posix=True)
+         # Add these special characters that are not in the default lexer
+         self.lexer.wordchars += "@%{}=$:+^,()`"
+diff --git a/src/cowrie/ssh/forwarding.py b/src/cowrie/ssh/forwarding.py
+index ad23fd8f..9dec3038 100644
+--- a/src/cowrie/ssh/forwarding.py
++++ b/src/cowrie/ssh/forwarding.py
+@@ -36,6 +36,16 @@ def cowrieOpenConnectForwardingClient(remoteWindow, remoteMaxPacket, data, avata
+         src_port=origHP[1],
+     )
+ 
++    # Cowrie-policy-engine patch 02: on_tunnel_request hook (P6). Baseline
++    # Cowrie already refuses by default (FakeForwardingChannel below); the
++    # hook records the IOC and lets P6 add policy-side decisions.
++    try:
++        from policy_engine.hooks import on_tunnel_request
++
++        on_tunnel_request(avatar, remoteHP[0], remoteHP[1], origHP[0], origHP[1])
++    except Exception:
++        pass
++
+     # Forward redirect
+     redirectEnabled: bool = CowrieConfig.getboolean(
+         "ssh", "forward_redirect", fallback=False
+diff --git a/src/cowrie/ssh/transport.py b/src/cowrie/ssh/transport.py
+index 694a18b2..0138d8bd 100644
+--- a/src/cowrie/ssh/transport.py
++++ b/src/cowrie/ssh/transport.py
+@@ -89,6 +89,15 @@ class HoneyPotSSHTransport(transport.SSHServerTransport, TimeoutMixin):
+         self.startTime: float = time.time()
+         self.setTimeout(self.auth_timeout)
+ 
++        # Cowrie-policy-engine patch 02: on_connect hook (P3 throttling,
++        # P8 lookup). Hook is exception-safe; failure falls back to baseline.
++        try:
++            from policy_engine.hooks import on_connect
++
++            on_connect(self)
++        except Exception:
++            pass
++
+     def sendKexInit(self) -> None:
+         """
+         Don't send key exchange prematurely
+@@ -218,6 +227,15 @@ class HoneyPotSSHTransport(transport.SSHServerTransport, TimeoutMixin):
+             langCS=langCS,
+         )
+ 
++        # Cowrie-policy-engine patch 02: on_kex hook (HASSH propagation to
++        # the policy context).
++        try:
++            from policy_engine.hooks import on_kex
++
++            on_kex(self, hassh, hasshAlgorithms)
++        except Exception:
++            pass
++
+         return transport.SSHServerTransport.ssh_KEXINIT(self, packet)
+ 
+     def timeoutConnection(self) -> None:
+@@ -250,6 +268,16 @@ class HoneyPotSSHTransport(transport.SSHServerTransport, TimeoutMixin):
+         """
+         This seems to be the only reliable place of catching lost connection
+         """
++        # Cowrie-policy-engine patch 02: on_session_close hook (P8 last-seen
++        # update, context release). Runs BEFORE super().connectionLost so the
++        # engine can still read transport attributes.
++        try:
++            from policy_engine.hooks import on_session_close
++
++            on_session_close(self)
++        except Exception:
++            pass
++
+         self.setTimeout(None)
+         transport.SSHServerTransport.connectionLost(self, reason)
+         self.transport.connectionLost(reason)
+diff --git a/src/twisted/plugins/cowrie_plugin.py b/src/twisted/plugins/cowrie_plugin.py
+index 5fbfd5a2..d350ed6f 100644
+--- a/src/twisted/plugins/cowrie_plugin.py
++++ b/src/twisted/plugins/cowrie_plugin.py
+@@ -155,6 +155,16 @@ Makes a Cowrie SSH/Telnet honeypot.
+         application = service.Application("cowrie")
+         self.topService.setServiceParent(application)
+ 
++        # Cowrie-policy-engine patch 02: bootstrap the policy engine. Failure
++        # here is non-fatal; on error the engine stays None and all hook
++        # calls become no-ops, restoring baseline Cowrie behaviour.
++        try:
++            import policy_engine
++
++            policy_engine.bootstrap(CowrieConfig)
++        except Exception:
++            pass
++
+         # initialise VM pool handling - only if proxy AND pool set to enabled, and pool is to be deployed here
+         # or also enabled if pool_only is true
+         backend_type: str = CowrieConfig.get("honeypot", "backend", fallback="shell")

@@ -1,0 +1,311 @@
+Metadata-Version: 2.4
+Name: policy_engine
+Version: 0.1.0
+Summary: Policy engine for Cowrie-based honeypot research prototype
+Author: Steve Osoro
+License: BSD-3-Clause
+Keywords: cowrie,honeypot,ssh,security-research
+Classifier: Development Status :: 3 - Alpha
+Classifier: License :: OSI Approved :: BSD License
+Classifier: Programming Language :: Python :: 3
+Classifier: Programming Language :: Python :: 3 :: Only
+Classifier: Topic :: Security
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: PyYAML>=6.0
+Requires-Dist: Twisted>=23.0
+Provides-Extra: dev
+Requires-Dist: pytest>=7.4; extra == "dev"
+Requires-Dist: pytest-cov>=4.1; extra == "dev"
+
+# Cowrie Policy Engine
+
+A research fork of [Cowrie](https://github.com/cowrie/cowrie) that adds a
+deterministic, auditable policy layer on top of the upstream SSH honeypot.
+Built for a 30-day measurement study of attacker behaviour; designed to fail
+safely back to baseline Cowrie at any failure.
+
+This project is **Cowrie-based** and **Cowrie-derived**. All upstream Cowrie
+source remains under BSD-3-Clause with original SPDX headers intact. See
+`cowrie/LICENSE.rst` and `LICENSES/`.
+
+## Status
+
+**Phase 8 — all eight policies implemented.** P1-P8 are live behind
+opt-in config toggles. The Cowrie policy engine reaches its full
+target scope:
+
+- P1 — credential-adaptive response (bucket routing + persona pick)
+- P2 — command-aware fingerprinting consistency
+- P3 — shell-probe and session-rate throttling
+- P4 — SSH key injection detection and containment
+- P5 — malware delivery capture and containment
+- P6 — TCP tunnel logging and safe refusal
+- P7 — deception depth scoring (heuristic; decoy exposure stubbed)
+- P8 — repeat-attacker profiling
+
+Phase 8 ships on top of Phase 7:
+
+- P7 computes a session depth score on every command:
+  `score = command_count + 1.5 * unique_command_count + keyword_bonus`
+  with a binary keyword bonus (default 10) per CLAUDE.md §23's
+  "Initial Heuristic". Every emitted rationale is labelled as
+  **heuristic** so downstream consumers cannot treat the score as
+  validated attacker-intent detection.
+- The threshold-crossing event fires exactly once per session and is
+  surfaced both on `UpdateDepthScoreDecision.threshold_crossed` and
+  via a one-time `LogOnlyDecision` for human readability.
+- Suspicious keywords (`miner`, `.local/share/TelegramDesktop`,
+  `locate`, …) are configurable as regex patterns in
+  `policy_engine.yaml`. Default list matches CLAUDE.md §23 examples.
+- Decoy exposure remains a **stub** (CLAUDE.md §23 #2-#3: defer runtime
+  filesystem modification until persona-coherent fixtures exist).
+  Enabling `decoy_exposure_enabled: true` logs a one-time note that
+  the operator's intent has been observed but no FS state is mutated.
+- P7 **never** overrides `ctx.profile`, preserving the persona chosen
+  by P1/P2 (CLAUDE.md §23 RouterOS/MikroTik warning: don't mix
+  incompatible OS personas).
+
+Phase 7 ships on top of Phase 6:
+
+- P6 deduplicates SSH `direct-tcpip` destinations into a new
+  `tunnel_requests` SQLite table keyed by `(destination_ip,
+  destination_port)`. Each row carries `first_seen`, `last_seen`,
+  `request_count` — exactly the JSON IOC export shape in
+  CLAUDE.md §22. Per-attempt attribution (src_ip, hassh, session_id)
+  stays in `policy_decisions.log`.
+- The loader now enforces a hard safety check: enabling P6 with
+  `[ssh] forward_redirect = true` OR `[ssh] forward_tunnel = true` in
+  `cowrie.cfg` is rejected at config load. Either setting would
+  bypass Cowrie's default `FakeForwardingChannel` and turn the
+  honeypot into an open relay (Phase 0 Risk R-3 / CLAUDE.md §5 #11).
+- Research mode (CLAUDE.md §22 optional local-sink capture) stays
+  disabled by default. Enabling it requires both
+  `policy.p6_tunnel_logging.research_mode_enabled: true` *and*
+  `data_handling.irb_approved_research_mode: true` in the YAML
+  side-file. Both are loader-validated; the engine refuses to start
+  otherwise.
+- P6 contains no outbound-socket code (statically verified by test).
+  Refusal semantics stay at upstream Cowrie's `FakeForwardingChannel`,
+  which accepts the channel and immediately closes — observably
+  equivalent to `OPEN_ADMINISTRATIVELY_PROHIBITED` from the attacker's
+  perspective.
+
+Phase 6 ships on top of Phase 5:
+
+- P5 detects download intent at `on_command` (regex over a small set of
+  download utilities: `wget`, `curl`, `sftp`, `scp`, `tftp`, `ftp`,
+  `fetch`) and extracts URLs from the command line (including quoted
+  URLs and `curl URL | sh` pipelines). Detection is observe-only — it
+  does not block the command (CLAUDE.md §21 #1: prefer Cowrie native
+  capture).
+- A new output plugin `cowrie.output.policy_engine_observer` filters
+  for `cowrie.session.file_download` (and `.failed`) events and
+  forwards them to the engine via a new `on_file_download` hook. The
+  engine correlates each event to its `PolicyContext` by `session`
+  UUID and dispatches to P5.
+- P5 records each capture in a new `malware_captures` SQLite table
+  with `shasum`, `size`, `outfile`, `command`, `status`, and
+  `ti_submission_status`. Cowrie's own `Artifact` already wrote the
+  bytes byte-exact and computed SHA256; P5 never re-reads or modifies
+  the file (CLAUDE.md §21 #2-#4).
+- Sandboxed refetch (CLAUDE.md §21 #6, §13) and threat-intel
+  submission (CLAUDE.md §21 #8) are both **disabled by default**.
+  Refetch is an explicit out-of-process worker design — P5 only writes
+  the row; nothing in the Cowrie process touches captured bytes. TI
+  submission is loader-rejected unless the YAML side-file sets
+  `data_handling.allow_third_party_submission: true`; when enabled, P5
+  marks captures `ti_submission_status='pending'` (or `'rate_limited'`
+  past the daily quota) for an external worker to pick up.
+
+Phase 5 ships on top of Phase 4:
+
+- P3 keeps a sliding-window in-memory rate tracker per src_ip
+  (CLAUDE.md §19 #9 forbids persistence here). When a src_ip exceeds
+  the configured threshold, P3 returns a jittered `DelayDecision` (2-7 s
+  default, deterministic under a fixed deployment_seed) and optionally
+  a `CloseDecision` when `close_excess_sessions` is true.
+- The engine now *applies* connect-time decisions to the underlying
+  Twisted transport: `DelayDecision` → `pauseProducing` + `reactor.callLater`
+  + `resumeProducing` (non-blocking; only the noisy src_ip is paused),
+  `CloseDecision` → `transport.loseConnection()`.
+- Decisions are clamped to a 30 s upper bound so a mis-configured
+  threshold cannot keep a socket half-open indefinitely.
+- Per-policy jitter is seeded from the engine's deployment_seed RNG so
+  the same `(seed, sequence of connections)` produces the same delays
+  across runs — testable and reproducible per CLAUDE.md §15.5.
+
+No new upstream Cowrie patches. P3 reuses the `on_connect` hook from
+patch 02; the new behavioural application sits inside the engine
+process.
+
+Phase 4 ships on top of Phase 3:
+
+- P8 owns auth-time lookups across the `(HASSH, src_ip)` identity key.
+  On every successful auth, P8 reads any prior `attacker_history` row,
+  restores the bucket / pinned profile / deep_engagement flag onto the
+  context BEFORE P1 and P2 run, and increments the visit counter.
+- P1 and P2 short-circuit when P8 has already restored state — P1
+  honours `ctx.bucket_frozen`, P2 honours `ctx.profile is not None`.
+  Returning clients see the same bucket and persona every visit;
+  deep_engagement persists across the configured TTL.
+- At session close, P8 writes the session's final bucket / profile /
+  deep_engagement back to `attacker_history` so the next visit's
+  lookup sees current state.
+- Without HASSH the policy falls back to session-scoped tracking only
+  (CLAUDE.md §26 `fallback_key: src_ip_session`): visits are not
+  persisted, state is never restored. This prevents leaking state
+  between distinct clients sharing one src_ip on NAT'd networks.
+- Storage methods split: `register_visit` increments the count and
+  refreshes `last_seen`; `update_attacker_state` writes the policy
+  outcome fields without re-incrementing. Phase 1's
+  `upsert_attacker_visit` is kept as a backwards-compat shim.
+
+No new upstream Cowrie patches are needed for P8 — the existing
+`on_auth` and `on_session_close` hooks from patch 02 carry everything
+P8 reads.
+
+The final target is full implementation of all eight policies; see
+[`CLAUDE.md`](CLAUDE.md) for the requirements and
+[`PHASE0_REPORT.md`](PHASE0_REPORT.md) for the upstream-Cowrie inspection
+that this implementation is built on.
+
+## Layout
+
+```
+Cowrie_policy_engine/
+  CLAUDE.md                       # project requirements (operator-owned)
+  PHASE0_REPORT.md                # upstream Cowrie inspection report
+  DEVIATIONS.md                   # every change to upstream Cowrie, with reason and revert
+  README.md                       # this file
+  Makefile                        # install / uninstall / test
+  pyproject.toml                  # policy_engine package metadata
+  cowrie/                         # upstream Cowrie submodule (BSD-3-Clause, untouched until install)
+  policy_engine/                  # our Python package
+    __init__.py                   # bootstrap, get_engine
+    hooks.py                      # thin bridge called from patched Cowrie sites
+    decisions.py                  # typed decision dataclasses
+    context.py                    # per-session PolicyContext
+    persona.py                    # HostProfile dataclass
+    persona_registry.py           # loads HostProfiles, deterministic picker (Phase 2)
+    safety.py                     # @safe_policy_call exception barrier
+    logger.py                     # JSONL decision / error logger
+    storage.py                    # reactor-safe SQLite wrapper
+    loader.py                     # INI + YAML config loader
+    engine.py                     # hook dispatcher with fixed policy order
+    policies/                     # All eight policies (P1-P8) implemented
+  cowrie_plugins/
+    cowrie/output/
+      policy_decisions.py         # observes cowrie.policy.decision events
+      policy_errors.py            # observes cowrie.policy.error events
+      policy_engine_observer.py   # forwards cowrie.session.file_download to P5 (Phase 6)
+  patches/
+    01-hassh-on-transport.patch          # store HASSH on the transport
+    02-policy-engine-hooks.patch         # install policy hook calls at 6 sites
+    03-phase2-persona-and-meminfo.patch  # realm persona overlay + free.py R-1 fix
+  etc/
+    cowrie.cfg.policy.example     # [policy_engine] + [policy_*] sections to merge
+    policy_engine.yaml.example    # nested per-policy config (bucket regexes, personas)
+  tests/                          # pytest suite for Phase 1 infrastructure
+  var/
+    log/                          # policy_decisions.log, policy_errors.log
+    lib/                          # policy_state.sqlite
+```
+
+## Install
+
+The recommended path is a [direct fork with submodule + overlay
+packages](PHASE0_REPORT.md#18-architecture-recommendation):
+
+```sh
+# 1. Clone with submodules
+git clone --recurse-submodules <this-repo-url>
+
+# 2. Optional: create a venv first
+python -m venv .venv && source .venv/bin/activate
+
+# 3. Apply the two upstream patches and install both packages
+make install
+```
+
+`make install` performs:
+
+1. `git apply` of `patches/01-hassh-on-transport.patch` against the
+   `cowrie/` submodule.
+2. `git apply` of `patches/02-policy-engine-hooks.patch` against the
+   `cowrie/` submodule.
+3. `pip install -e ./policy_engine` (so `import policy_engine` works).
+4. Symlink `cowrie_plugins/cowrie/output/policy_decisions.py` and
+   `policy_errors.py` into `cowrie/src/cowrie/output/`.
+
+`make uninstall` reverses every step. After uninstall the `cowrie/`
+submodule has a clean `git status` and the patched sites revert to
+upstream behaviour.
+
+## Configuration
+
+Two files, both optional:
+
+- `etc/cowrie.cfg` — Cowrie's existing INI; add the sections from
+  `etc/cowrie.cfg.policy.example` to enable the engine. Every policy starts
+  with `enabled = false`.
+- `etc/policy_engine.yaml` — nested structures (per-bucket regex lists,
+  persona definitions). Path is set in `[policy_engine] config_yaml` in the
+  INI.
+
+A `[policy_engine] deployment_seed` value makes every randomised choice
+(persona pinning, jitter sequences) reproducible across runs.
+
+## Safety invariants
+
+Hard limits from `CLAUDE.md` §5 that the engine enforces:
+
+- Captured malware is **never** executed. There is no code path that calls
+  any captured artifact.
+- `[ssh] forward_tunnel = true` is rejected at config-load time when P6 is
+  enabled; baseline Cowrie behaviour (`FakeForwardingChannel` refuses) is
+  retained otherwise.
+- Every policy hook is wrapped in `@safe_policy_call`. On exception, the
+  policy returns a `LogOnlyDecision`, the error is recorded in
+  `policy_errors.log`, and the session continues at baseline.
+- Cowrie itself must run as a non-root user; expose port 22 via iptables
+  DNAT `22→2222` (`INSTALL.rst` in the submodule documents this).
+
+## Logging
+
+Two JSONL streams, separate from Cowrie's `cowrie.json`:
+
+- `var/log/cowrie/policy_decisions.log` — one line per policy decision; schema
+  in `CLAUDE.md` §15.1.
+- `var/log/cowrie/policy_errors.log` — one line per policy exception; schema
+  in `CLAUDE.md` §15.2.
+
+These are emitted as `cowrie.policy.decision` and `cowrie.policy.error`
+Twisted log events, then written by the two output plugins in
+`cowrie_plugins/`. They flow through the same observer pipeline as every
+other Cowrie event, so external SIEMs receive them automatically.
+
+## Tests
+
+```sh
+make test
+```
+
+Runs `pytest tests/`. Phase 1 covers the seven infrastructure items from
+`CLAUDE.md` §30 (config load, invalid-config rejection, enable/disable,
+decision-log format, error-log format, SQLite init, SQLite write-failure
+fallback). Policy-behaviour tests land in their respective phases.
+
+## License and attribution
+
+This repository carries two licenses:
+
+- **Upstream Cowrie source** (everything inside `cowrie/`) is BSD-3-Clause,
+  copyright Upi Tamminen 2009-2024 and Michel Oosterhof 2014-2026. SPDX
+  headers on individual files are authoritative.
+- **Our additions** (everything outside `cowrie/`) are BSD-3-Clause as well,
+  to keep the project under a single license. Each new file carries an
+  `SPDX-License-Identifier: BSD-3-Clause` header.
+
+Per BSD-3-Clause clause 3, do not use the original Cowrie authors' names
+to endorse this derivative.

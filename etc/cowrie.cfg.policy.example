@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-FileCopyrightText: 2026 Steve Osoro
+#
+# Policy engine configuration to be merged into your cowrie.cfg.
+# Every policy ships disabled. Toggle one on at a time and read the
+# corresponding section of CLAUDE.md before enabling.
+
+# =============================================================================
+# Top-level engine
+# =============================================================================
+[policy_engine]
+
+# Master switch. If false, all hooks no-op even if individual policies are on.
+enabled = false
+
+# Used to seed deterministic random choices (persona selection, jitter ranges).
+# Change before deployment. Keep secret if you treat the seed as part of the
+# experiment's reproducibility surface.
+deployment_seed = change-me-before-deployment
+
+# Path to the YAML side-file holding nested per-policy structures
+# (bucket regex lists, persona definitions, ...).
+config_yaml = etc/policy_engine.yaml
+
+# State store. SQLite is opened in WAL mode by the engine.
+sqlite_path = var/lib/cowrie/policy_state.sqlite
+
+# Retention horizon for SQLite rows. Older rows are purged daily.
+retention_days = 90
+
+# JSONL log paths. Emitted as cowrie.policy.decision / cowrie.policy.error
+# log events; the output_policy_decisions / output_policy_errors plugins
+# below write them to disk.
+decision_log = var/log/cowrie/policy_decisions.log
+error_log    = var/log/cowrie/policy_errors.log
+
+
+# =============================================================================
+# Per-policy enable flags. Detail lives in policy_engine.yaml.
+# =============================================================================
+
+# Phase 2 — Credential-Adaptive Response
+[policy_p1_credential_router]
+enabled = false
+
+# Phase 2 — Command-Aware Fingerprinting Consistency
+[policy_p2_fingerprint_consistency]
+enabled = false
+detect_first_n_commands = 3
+
+# Phase 5 — Shell-Probe / Session-Rate Throttling
+[policy_p3_rate_throttling]
+enabled = false
+sessions_per_minute_threshold = 10
+delay_min_seconds = 2
+delay_max_seconds = 7
+close_excess_sessions = false
+
+# Phase 3 — SSH Key Injection Detection
+[policy_p4_key_injection]
+enabled = false
+deep_engagement_ttl_hours = 72
+validate_public_key = false
+require_read_after_write_consistency = false
+
+# Phase 6 — Malware Delivery Capture
+[policy_p5_malware_capture]
+enabled = false
+use_native_cowrie_capture = true
+sandbox_refetch_enabled = false
+threat_intel_submission_enabled = false
+max_submissions_per_day = 50
+
+# Phase 7 — TCP Tunnel Logging
+[policy_p6_tunnel_logging]
+enabled = false
+refuse_by_default = true
+research_mode_enabled = false
+local_sink_capture_bytes = 4096
+
+# Phase 8 — Deception Depth Scoring
+[policy_p7_depth_scoring]
+enabled = false
+threshold = 25
+keyword_bonus = 10
+decoy_exposure_enabled = false
+
+# Phase 4 — Repeat-Attacker Profiling
+[policy_p8_repeat_attacker]
+enabled = false
+key = hassh_src_ip
+fallback_key = src_ip_session
+
+
+# =============================================================================
+# Output plugins for the JSONL decision / error streams.
+# =============================================================================
+[output_policy_decisions]
+enabled = false
+logfile = var/log/cowrie/policy_decisions.log
+
+[output_policy_errors]
+enabled = false
+logfile = var/log/cowrie/policy_errors.log
+
+# Phase 6 — forwards Cowrie's cowrie.session.file_download events into
+# the policy engine for P5. No disk writes from this plugin.
+[output_policy_engine_observer]
+enabled = false

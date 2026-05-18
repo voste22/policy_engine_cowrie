@@ -1,0 +1,126 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# SPDX-FileCopyrightText: 2026 Steve Osoro
+#
+# Nested policy configuration. The path is referenced from
+# cowrie.cfg [policy_engine] config_yaml = etc/policy_engine.yaml.
+#
+# Phase 2 ships a single persona that matches upstream Cowrie's honeyfs
+# (Debian 12, Intel Xeon E5-2680 v4, 4 GB RAM). Add more entries under
+# `policies.p2_fingerprint_consistency.personas` and map buckets via
+# `policies.p1_credential_router.bucket_personas` to use them.
+
+# =============================================================================
+# Data-handling defaults (overrides take effect at engine load)
+# =============================================================================
+data_handling:
+  retention_days: 90
+  redact_passwords_in_summaries: true
+  restrict_captured_binaries: true
+  allow_third_party_submission: false
+  # Set to true ONLY with documented institutional/IRB approval; required
+  # if you enable P6 research_mode_enabled.
+  irb_approved_research_mode: false
+
+
+policies:
+  # ---------------------------------------------------------------------------
+  # P1 — Credential-Adaptive Response. CLAUDE.md §17.
+  # ---------------------------------------------------------------------------
+  p1_credential_router:
+    buckets:
+      admin-default:
+        username_patterns: ["^admin$"]
+        password_patterns: ["^(admin|password|123456|admin123)$"]
+      root-weak:
+        username_patterns: ["^root$"]
+        # We don't have the password at the checker hook site (Phase 2),
+        # so password_patterns are advisory; the rule fires on username
+        # alone. Phase 2.5 will fix this by moving the hook to userauth.
+        password_patterns: ["^(password|admin|qwerty|root|123456|toor|letmein)$"]
+      service-account:
+        username_patterns:
+          - "^(postgres|oracle|mysql|git|docker|hadoop|ubuntu|pi|tomcat|jenkins|elastic|kafka|mongodb|redis)$"
+      anomalous:
+        # Username == password triggers the anomalous bucket. Phase 2:
+        # we lack the password at the hook site, so this never fires
+        # for now. The rule is documented here for Phase 2.5 completion.
+        username_equals_password: true
+        high_entropy: true
+        high_entropy_min_shannon_bits: 4.0
+
+    # Bucket → persona mapping. Buckets not listed here fall back to the
+    # default profile. Phase 2 ships one persona, so every bucket maps
+    # to it. Operators add more personas (below) and route here.
+    bucket_personas:
+      admin-default: ["debian-12-amd64-xeon"]
+      root-weak: ["debian-12-amd64-xeon"]
+      service-account: ["debian-12-amd64-xeon"]
+      anomalous: ["debian-12-amd64-xeon"]
+
+  # ---------------------------------------------------------------------------
+  # P2 — Fingerprinting Consistency. CLAUDE.md §18.
+  # ---------------------------------------------------------------------------
+  p2_fingerprint_consistency:
+    # The default profile if no bucket matches.
+    default_profile_id: debian-12-amd64-xeon
+
+    # Persona library. The shipped profile matches upstream Cowrie's
+    # honeyfs (Debian 12) and cowrie.cfg.dist (kernel 6.1.0-21-amd64,
+    # arch linux-x64-lsb). Adding more personas requires matching
+    # honeyfs trees for full consistency; CLAUDE.md §17 #5 allows
+    # starting with a shared base filesystem and lightweight overlays.
+    personas:
+      debian-12-amd64-xeon:
+        hostname: svr04
+        kernel_name: Linux
+        kernel_version: 6.1.0-21-amd64
+        kernel_build: "#1 SMP PREEMPT_DYNAMIC Debian 6.1.90-1 (2024-05-03)"
+        arch: linux-x64-lsb
+        machine: x86_64
+        cpu_model: "Intel(R) Xeon(R) CPU E5-2680 v4 @ 2.40GHz"
+        cpu_cores: 4
+        mem_total_kb: 4054744
+        distro_id: debian
+        distro_version: "12"
+
+    # Fingerprint command patterns. Compiled to regex; first match wins
+    # (terse pattern is checked before comprehensive).
+    fingerprint_commands:
+      comprehensive:
+        - '^uname(?:\s|$)'
+        - '^arch(?:\s|$)'
+        - '^uptime(?:\s|$)'
+        - '^lscpu(?:\s|$)'
+        - '^free(?:\s|$)'
+        - 'cat\s+/proc/cpuinfo\b'
+        - 'cat\s+/proc/meminfo\b'
+        - '^lspci(?:\s|$)'
+        - '^lshw(?:\s|$)'
+        - '^df(?:\s|$)'
+      terse:
+        - '^uname\s+-[a-z]*[svnrm]'    # uname -s -v -n -r -m and shorter combos
+        - '^uname\s+-a\s*$'
+
+  # ---------------------------------------------------------------------------
+  # P4 — Detection regex (used in Phase 3).
+  # ---------------------------------------------------------------------------
+  p4_key_injection:
+    write_command_indicators:
+      - "authorized_keys"
+      - ".ssh/"
+      - "chmod"
+      - "chattr"
+      - "mkdir"
+    public_key_regex: "(ssh-(?:rsa|ed25519|dss|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521))\\s+([A-Za-z0-9+/=]+)\\s*(\\S*)?"
+
+  # ---------------------------------------------------------------------------
+  # P7 — Suspicious keywords (used in Phase 8).
+  # ---------------------------------------------------------------------------
+  p7_depth_scoring:
+    keywords:
+      - "miner"
+      - ".local/share/TelegramDesktop"
+      - "locate"
+      - "/home/.*/Documents"
+      - "history"
+      - "ec2-metadata"
